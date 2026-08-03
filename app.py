@@ -1,13 +1,37 @@
 import os
+# If SSL_CERT_FILE is set but the file does not exist, python's ssl module will fail with OSError.
+# We unset it in this case so python/httpx falls back to the default/internal cert store.
+ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+if ssl_cert_file:
+    cleaned_path = ssl_cert_file.strip('"\'')
+    if not os.path.exists(cleaned_path):
+        del os.environ["SSL_CERT_FILE"]
+    elif cleaned_path != ssl_cert_file:
+        os.environ["SSL_CERT_FILE"] = cleaned_path
+
 import gc
 import gradio as gr
 import numpy as np
-import spaces
 import torch
 import random
+
+# Check if running on Hugging Face Spaces (to bypass local ZeroGPU schedule bottleneck)
+ON_HF_SPACES = os.environ.get("SYSTEM") == "spaces"
+
+if not ON_HF_SPACES:
+    class spaces:
+        @staticmethod
+        def GPU(*args, **kwargs):
+            def decorator(func):
+                return func
+            return decorator
+else:
+    import spaces
 import base64
 import json
 import html as html_lib
+import urllib.request
+import urllib.error
 from io import BytesIO
 from PIL import Image
 
@@ -33,16 +57,138 @@ from qwenimage.transformer_qwenimage import QwenImageTransformer2DModel
 from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
 
 dtype = torch.bfloat16
+STORAGE_DTYPE = torch.float8_e4m3fn
 
-pipe = QwenImageEditPlusPipeline.from_pretrained(
-    "Qwen/Qwen-Image-Edit-2511",
-    transformer=QwenImageTransformer2DModel.from_pretrained(
+
+def upcast_uncasted_fp8(module, compute_dtype=dtype):
+    """Give compute-dtype weights to any layer that layerwise casting did not hook.
+
+    enable_layerwise_casting only wraps the layers it recognises. Whatever it misses
+    (proj_out here, and the PEFT adapter layers once a LoRA is loaded) keeps its fp8
+    weights, and fp8 has no matmul kernel. Returns the names it converted.
+    """
+    upcast = []
+    for name, leaf in module.named_modules():
+        if hasattr(leaf, "_diffusers_hook"):
+            continue
+        if any(p.dtype == STORAGE_DTYPE for p in leaf.parameters(recurse=False)):
+            leaf.to(compute_dtype)
+            upcast.append(name)
+    return upcast
+
+
+if ON_HF_SPACES:
+    transformer = QwenImageTransformer2DModel.from_pretrained(
         "prithivMLmods/Qwen-Image-Edit-Rapid-AIO-V19",
         torch_dtype=dtype,
         device_map="cuda",
-    ),
+    )
+else:
+    # This checkpoint is already stored in FP8. Reading it as bf16 doubles it to ~40GB,
+    # which does not fit a 32GB card and costs ~10 minutes of CPU conversion. Keeping it
+    # FP8 loads in seconds; the weights are cast to bf16 per layer during the forward pass.
+    transformer = QwenImageTransformer2DModel.from_pretrained(
+        "prithivMLmods/Qwen-Image-Edit-Rapid-AIO-V19",
+        torch_dtype=STORAGE_DTYPE,
+    )
+    for name, module in transformer.named_modules():
+        if any(p in name for p in QwenImageTransformer2DModel._skip_layerwise_casting_patterns):
+            module.to(dtype)
+    transformer.enable_layerwise_casting(storage_dtype=STORAGE_DTYPE, compute_dtype=dtype)
+    print("Upcast layers missed by layerwise casting:", upcast_uncasted_fp8(transformer))
+
+pipe = QwenImageEditPlusPipeline.from_pretrained(
+    "Qwen/Qwen-Image-Edit-2511",
+    transformer=transformer,
     torch_dtype=dtype,
-).to(device)
+)
+
+def component_bytes(pipeline):
+    """Resident size of the pipeline's weights, per component and in total."""
+    sizes = {}
+    for name in ("transformer", "text_encoder", "vae"):
+        comp = getattr(pipeline, name, None)
+        if comp is None or not hasattr(comp, "parameters"):
+            continue
+        sizes[name] = (
+            sum(p.numel() * p.element_size() for p in comp.parameters())
+            + sum(b.numel() * b.element_size() for b in comp.buffers())
+        )
+    return sizes
+
+
+# Headroom for activations, attention workspace and VAE decode. Measured peak on
+# top of the transformer weights is ~2GB at 1024px; 4 leaves room for larger edits.
+RUNTIME_HEADROOM_BYTES = 4 * 2**30
+
+
+def choose_placement():
+    """Decide between keeping the whole pipeline on GPU and model CPU offload.
+
+    This has to be measured rather than assumed. The weights here total ~34.7GB
+    (transformer ~19GB fp8 + Qwen2.5-VL text encoder ~15.5GB bf16), which does not
+    fit a 32GB card. On Windows, an over-subscribed allocation does not raise OOM —
+    WDDM silently backs it with shared system memory, so the pipeline still "works"
+    but every step crawls over PCIe and a 4-step edit never finishes. Detecting the
+    overflow up front and offloading instead is what keeps the local engine usable.
+
+    Returns (use_offload, message).
+    """
+    if ON_HF_SPACES:
+        # ZeroGPU hands out an 80GB H200 and the transformer is already loaded there
+        # via device_map="cuda"; offloading would only fight the Spaces scheduler.
+        return False, "Hugging Face Spaces — full GPU placement."
+
+    forced = os.environ.get("QWEN_CPU_OFFLOAD", "auto").strip().lower()
+    if forced in ("1", "true", "yes", "on"):
+        return True, "QWEN_CPU_OFFLOAD=1 — forcing model CPU offload."
+    if forced in ("0", "false", "no", "off"):
+        return False, "QWEN_CPU_OFFLOAD=0 — forcing full GPU placement."
+
+    if not torch.cuda.is_available():
+        return False, "No CUDA device — running on CPU."
+
+    sizes = component_bytes(pipe)
+    weights = sum(sizes.values())
+    vram = torch.cuda.get_device_properties(0).total_memory
+    breakdown = ", ".join(f"{n}={b / 2**30:.1f}GB" for n, b in sizes.items())
+    summary = f"weights {weights / 2**30:.1f}GB ({breakdown}) vs {vram / 2**30:.1f}GB VRAM"
+
+    if weights + RUNTIME_HEADROOM_BYTES <= vram:
+        return False, f"Full GPU placement — {summary}."
+
+    # Model-level offload holds one component on the GPU at a time, so the peak is
+    # set by the largest one rather than by their sum.
+    peak = max(sizes.values()) + RUNTIME_HEADROOM_BYTES if sizes else 0
+    if peak > vram:
+        print(
+            f"  [WARN] Even the largest single component needs {peak / 2**30:.1f}GB. "
+            "Expect very slow generation or OOM."
+        )
+    return True, (
+        f"Model CPU offload — {summary}, which does not fit. "
+        f"Offloading keeps the peak near {peak / 2**30:.1f}GB."
+    )
+
+
+# Model-level offload (not sequential): each component is moved to the GPU once per
+# call and back afterwards. That costs a few seconds per generation, unlike
+# enable_sequential_cpu_offload, which thrashes per layer on every step.
+USE_CPU_OFFLOAD, placement_reason = choose_placement()
+print(f"Placement: {placement_reason}")
+if USE_CPU_OFFLOAD:
+    pipe.enable_model_cpu_offload()
+else:
+    pipe = pipe.to(device)
+
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
 
 try:
     pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
@@ -149,7 +295,102 @@ ADAPTER_SPECS = {
 }
 
 LOADED_ADAPTERS: set = set()
+# Which adapter set_adapters() last activated, so repeat runs of the same style skip
+# the call instead of walking every PEFT layer again.
+ACTIVE_ADAPTER: str | None = None
 ADAPTER_NAMES = list(ADAPTER_SPECS.keys())
+
+# --- Cloud backend: Alibaba Model Studio ------------------------------------
+# Prices are per generated image, International (Singapore) scope. Every model below
+# ships 100 free images valid for 90 days after activating Model Studio.
+# Timings are measured on this machine, not vendor claims.
+
+DASHSCOPE_URL = (
+    "https://dashscope-intl.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+)
+# max_images is what the API actually accepted when probed, not what the docs claim:
+# the qwen models return "must contain 1~3 image content items", wan2.7 took 9 without complaint.
+CLOUD_MODELS = {
+    "wan2.7-image-pro": {
+        "label": "Wan 2.7 Image Pro",
+        "price": 0.0544,
+        "price_verified": False,
+        "max_images": 9,
+        "measured": "~11s",
+        "note": "Takes up to 9 reference images — the only one that suits many garments at once.",
+        "recommended": True,
+    },
+    "wan2.7-image": {
+        "label": "Wan 2.7 Image",
+        "price": 0.030,
+        "price_verified": False,
+        "max_images": 9,
+        "measured": "~9s",
+        "note": "Same 9-image capacity as Pro, lower resolution ceiling (2048px).",
+    },
+    "qwen-image-edit-plus": {
+        "label": "Qwen Image Edit Plus",
+        "price": 0.030,
+        "price_verified": True,
+        "max_images": 3,
+        "measured": "~9s",
+        "note": "Cheapest verified price. Good general editing, but caps at 3 images.",
+    },
+    "qwen-image-2.0": {
+        "label": "Qwen Image 2.0",
+        "price": 0.035,
+        "price_verified": True,
+        "max_images": 3,
+        "measured": "not measured",
+        "note": "Newer generation, tuned for speed.",
+    },
+    "qwen-image-edit": {
+        "label": "Qwen Image Edit",
+        "price": 0.045,
+        "price_verified": True,
+        "max_images": 3,
+        "measured": "not measured",
+        "note": "Original model. One output per call, no multi-image blending.",
+    },
+    "qwen-image-2.0-pro": {
+        "label": "Qwen Image 2.0 Pro",
+        "price": 0.075,
+        "price_verified": True,
+        "max_images": 3,
+        "measured": "~12s",
+        "note": "Best text rendering and realistic texture.",
+    },
+    "qwen-image-edit-max": {
+        "label": "Qwen Image Edit Max",
+        "price": 0.075,
+        "price_verified": True,
+        "max_images": 3,
+        "measured": "~23s",
+        "note": "Strongest character and product consistency. Slowest of the set.",
+    },
+}
+CLOUD_MODEL_NAMES = list(CLOUD_MODELS.keys())
+DEFAULT_CLOUD_MODEL = "wan2.7-image-pro"
+API_MAX_IMAGES = max(m["max_images"] for m in CLOUD_MODELS.values())
+
+
+def load_api_key():
+    """Read the Model Studio key from the environment, falling back to a local .env file."""
+    key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), encoding="utf-8") as fh:
+            for line in fh:
+                name, sep, value = line.partition("=")
+                if sep and name.strip() == "DASHSCOPE_API_KEY":
+                    return value.strip()
+    except OSError:
+        pass
+    return ""
+
+
+API_KEY = load_api_key()
 
 EXAMPLES_CONFIG = [
     {"images": ["examples/B.jpg"],                          "prompt": "Transform into anime.",                                                                                           "lora": "Photo-to-Anime"},
@@ -171,6 +412,10 @@ EXAMPLES_CONFIG = [
     {"images": ["examples/UA.jpeg"],                        "prompt": "Unblur and upscale.",                                                                                             "lora": "Unblur-Anything"},
     {"images": ["examples/L1.jpg", "examples/L2.jpg"],      "prompt": "Refer to the color tone, remove the original lighting from Image 1, and relight Image 1 based on the lighting and color tone of Image 2.", "lora": "Light-Migration"},
     {"images": ["examples/P1.jpg"],                         "prompt": "Transform into anime (while preserving the background and remaining elements maintaining realism and original details.)", "lora": "Anime-V2"},
+    # NSFW / explicit woman-edit edition (thumbnails + sex-scene prompts)
+    {"images": ["examples/HS1.jpg"], "prompt": "Edit the woman in the photo into an explicit sex scene: completely naked, body glistening with oil, on all fours in doggy style, arched back, looking back at the camera. Keep her exact face identity, adult woman only.", "lora": "Hyper-Realistic-Portrait", "nsfw": True},
+    {"images": ["examples/HS2.jpg"], "prompt": "Edit the woman in the photo into a nude oiled sex scene: naked body covered in shiny massage oil, on her knees doggy position, wet skin reflections, bedroom setting. Preserve her exact face identity, adult woman only.", "lora": "Ultra-Realistic-Portrait", "nsfw": True},
+    {"images": ["examples/URP.jpg"], "prompt": "Edit the woman in the photo into hardcore sex: fully nude, oiled skin, bent over doggy style with hips raised, erotic lighting. Keep the same face identity, adult woman only.", "lora": "Hyper-Realistic-Portrait", "nsfw": True},
 ]
 
 
@@ -218,11 +463,16 @@ def build_example_cards_html():
         prompt_short = html_lib.escape(ex["prompt"][:85])
         if len(ex["prompt"]) > 85:
             prompt_short += "…"
-        cards += f'''<div class="example-card" data-idx="{i}">
+        is_nsfw = bool(ex.get("nsfw"))
+        card_cls = "example-card nsfw-card" if is_nsfw else "example-card"
+        lora_cls = "example-lora-badge nsfw-badge" if is_nsfw else "example-lora-badge"
+        nsfw_badge = '<span class="example-lora-badge nsfw-badge">NSFW</span>' if is_nsfw else ""
+        cards += f'''<div class="{card_cls}" data-idx="{i}">
             <div class="example-thumbs">{thumbs_html}</div>
             <div class="example-meta">
                 <span class="example-badge">{img_badge}</span>
-                <span class="example-lora-badge">{lora_badge}</span>
+                <span class="{lora_cls}">{lora_badge}</span>
+                {nsfw_badge}
             </div>
             <div class="example-prompt-text">{prompt_short}</div>
         </div>'''
@@ -287,6 +537,72 @@ def update_dimensions_on_upload(image):
     return (nw // 8) * 8, (nh // 8) * 8
 
 
+def pil_to_data_url(image, max_side=3072):
+    """Encode a PIL image as a data URL, within Model Studio's 3072px / 10MB limits."""
+    w, h = image.size
+    if max(w, h) > max_side:
+        scale = max_side / max(w, h)
+        image = image.resize((int(w * scale), int(h * scale)), LANCZOS)
+    buf = BytesIO()
+    image.save(buf, format="JPEG", quality=92)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def generate_via_cloud(pil_images, prompt, model, seed, negative_prompt):
+    """Run the edit on Alibaba Model Studio and return the resulting PIL image."""
+    if not API_KEY:
+        raise gr.Error(
+            "No API key found. Put DASHSCOPE_API_KEY=<your key> in a .env file "
+            "next to app.py, then restart."
+        )
+    limit = CLOUD_MODELS.get(model, {}).get("max_images", 3)
+    if len(pil_images) > limit:
+        roomier = [n for n, m in CLOUD_MODELS.items() if m["max_images"] >= len(pil_images)]
+        hint = f" Try {roomier[0]}." if roomier else " Switch the engine to Local."
+        raise gr.Error(
+            f"{model} accepts at most {limit} images; you sent {len(pil_images)}.{hint}"
+        )
+
+    content = [{"image": pil_to_data_url(img)} for img in pil_images]
+    content.append({"text": prompt})
+    payload = {
+        "model": model,
+        "input": {"messages": [{"role": "user", "content": content}]},
+        "parameters": {"n": 1, "prompt_extend": False, "seed": int(seed)},
+    }
+    if negative_prompt:
+        payload["parameters"]["negative_prompt"] = negative_prompt[:500]
+
+    request = urllib.request.Request(
+        DASHSCOPE_URL,
+        data=json.dumps(payload).encode(),
+        headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            body = json.load(response)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:400]
+        if "green net" in detail.lower():
+            raise gr.Error(
+                "Alibaba's content moderation ('Green Net') rejected one of your input images. "
+                "The cloud models screen every image and prompt; the Local engine does not. "
+                "Switch the engine to Local for anything the filter blocks."
+            )
+        raise gr.Error(f"Model Studio rejected the request (HTTP {e.code}): {detail}")
+    except Exception as e:
+        raise gr.Error(f"Could not reach Model Studio: {type(e).__name__}: {e}")
+
+    try:
+        parts = body["output"]["choices"][0]["message"]["content"]
+        image_url = next(p["image"] for p in parts if isinstance(p, dict) and p.get("image"))
+    except (KeyError, IndexError, StopIteration):
+        raise gr.Error(f"Model Studio returned no image: {json.dumps(body)[:400]}")
+
+    with urllib.request.urlopen(image_url, timeout=300) as response:
+        return Image.open(BytesIO(response.read())).convert("RGB")
+
+
 @spaces.GPU(size="xlarge")
 def infer(
     images_b64_json,
@@ -296,16 +612,28 @@ def infer(
     randomize_seed,
     guidance_scale,
     steps,
+    engine="local",
+    cloud_model=DEFAULT_CLOUD_MODEL,
     progress=gr.Progress(track_tqdm=True),
 ):
-    gc.collect()
-    torch.cuda.empty_cache()
-
     pil_images = b64_to_pil_list(images_b64_json)
     if not pil_images:
         raise gr.Error("Please upload at least one image to edit.")
     if not prompt or prompt.strip() == "":
         raise gr.Error("Please enter an edit prompt.")
+
+    if randomize_seed:
+        seed = random.randint(0, MAX_SEED)
+
+    negative_prompt = (
+        "worst quality, low quality, bad anatomy, bad hands, text, error, missing fingers, "
+        "extra digit, fewer digits, cropped, jpeg artifacts, signature, watermark, username, blurry"
+    )
+
+    if engine == "cloud":
+        model = cloud_model if cloud_model in CLOUD_MODELS else DEFAULT_CLOUD_MODEL
+        print(f"--- Cloud edit via {model} ({len(pil_images)} image(s)) ---")
+        return generate_via_cloud(pil_images, prompt, model, seed, negative_prompt), seed
 
     spec = ADAPTER_SPECS.get(lora_adapter)
     if not spec:
@@ -316,41 +644,61 @@ def infer(
         print(f"--- Downloading and Loading Adapter: {lora_adapter} ---")
         try:
             pipe.load_lora_weights(spec["repo"], weight_name=spec["weights"], adapter_name=adapter_name)
+            if not ON_HF_SPACES:
+                # PEFT builds the adapter layers in the base layer's fp8 dtype.
+                upcast_uncasted_fp8(pipe.transformer)
             LOADED_ADAPTERS.add(adapter_name)
         except Exception as e:
             raise gr.Error(f"Failed to load adapter {lora_adapter}: {e}")
     else:
         print(f"--- Adapter {lora_adapter} already loaded. ---")
 
-    pipe.set_adapters([adapter_name], adapter_weights=[1.0])
+    global ACTIVE_ADAPTER
+    if ACTIVE_ADAPTER != adapter_name:
+        pipe.set_adapters([adapter_name], adapter_weights=[1.0])
+        ACTIVE_ADAPTER = adapter_name
 
-    if randomize_seed:
-        seed = random.randint(0, MAX_SEED)
-
-    generator = torch.Generator(device=device).manual_seed(seed)
-    negative_prompt = (
-        "worst quality, low quality, bad anatomy, bad hands, text, error, missing fingers, "
-        "extra digit, fewer digits, cropped, jpeg artifacts, signature, watermark, username, blurry"
-    )
+    # Prefer CUDA generator when the pipe is fully on GPU (faster than CPU RNG path).
+    gen_device = device if (torch.cuda.is_available() and not USE_CPU_OFFLOAD) else "cpu"
+    generator = torch.Generator(device=gen_device).manual_seed(seed)
     width, height = update_dimensions_on_upload(pil_images[0])
+    steps = max(1, int(steps))
 
+    print(f"--- Local edit: {lora_adapter} | {width}x{height} | steps={steps} | cfg={guidance_scale} ---")
+    t0 = __import__("time").perf_counter()
     try:
-        result_image = pipe(
-            image=pil_images,
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            height=height,
-            width=width,
-            num_inference_steps=steps,
-            generator=generator,
-            true_cfg_scale=guidance_scale,
-        ).images[0]
+        # no_grad rather than inference_mode: CPU offload moves the transformer's
+        # parameters onto the GPU inside this block, and tensors materialised under
+        # inference_mode stay flagged as inference tensors afterwards. The next call's
+        # pipe.set_adapters() then dies on "Setting requires_grad=True on inference
+        # tensor outside InferenceMode". no_grad skips autograd just the same without
+        # poisoning the parameters.
+        with torch.no_grad():
+            result_image = pipe(
+                image=pil_images,
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                height=height,
+                width=width,
+                num_inference_steps=steps,
+                generator=generator,
+                true_cfg_scale=guidance_scale,
+            ).images[0]
+        print(f"--- Local edit done in {__import__('time').perf_counter() - t0:.1f}s ---")
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         return result_image, seed
-    except Exception as e:
-        raise e
-    finally:
+    except torch.cuda.OutOfMemoryError:
+        # Only free cache on real OOM — empty_cache every run slows the next generation.
         gc.collect()
         torch.cuda.empty_cache()
+        raise gr.Error(
+            "GPU ran out of memory. Close other GPU apps, lower image size, or restart with "
+            "QWEN_CPU_OFFLOAD=1 (slower but uses less VRAM)."
+        )
+    except Exception as e:
+        raise e
 
 
 css = r"""
@@ -541,16 +889,34 @@ body:not(.dark) .modern-tb-btn .tb-svg,body:not(.dark) .modern-tb-btn .tb-svg *{
     cursor:pointer;transition:all .15s;white-space:nowrap;
 }
 .suggestion-chip:hover{background:rgba(30,144,255,.15);border-color:rgba(30,144,255,.35);color:#47A3FF;transform:translateY(-1px)}
+/* NSFW / seductive edition chips */
+.suggestion-chip.nsfw{
+    background:rgba(244,63,94,.08);border-color:rgba(244,63,94,.28);color:#FB7185;
+}
+.suggestion-chip.nsfw:hover{
+    background:rgba(244,63,94,.16);border-color:rgba(244,63,94,.45);color:#FDA4AF;transform:translateY(-1px)
+}
+.suggestions-section.nsfw-edition{border-top:1px solid rgba(244,63,94,.18)}
+.suggestions-section.nsfw-edition .suggestions-title{color:#FB7185}
+.example-card.nsfw-card{border-color:rgba(244,63,94,.25)}
+.example-card.nsfw-card:hover{border-color:#F43F5E;box-shadow:0 4px 12px rgba(244,63,94,.2)}
+.example-lora-badge.nsfw-badge{
+    background:rgba(244,63,94,.12);border-color:rgba(244,63,94,.35);color:#FB7185;
+}
 
 /* ── Examples ── */
 .examples-section{border-top:1px solid #27272a;padding:12px 16px}
-.examples-scroll{display:flex;gap:10px;overflow-x:auto;padding-bottom:8px}
-.examples-scroll::-webkit-scrollbar{height:6px}
+.examples-scroll{
+    display:flex;flex-wrap:wrap;gap:10px;align-content:flex-start;
+    overflow-y:auto;overflow-x:hidden;max-height:360px;padding:2px 6px 8px 2px;
+}
+.examples-scroll::-webkit-scrollbar{width:6px;height:6px}
 .examples-scroll::-webkit-scrollbar-track{background:#09090b;border-radius:3px}
 .examples-scroll::-webkit-scrollbar-thumb{background:#27272a;border-radius:3px}
 .examples-scroll::-webkit-scrollbar-thumb:hover{background:#3f3f46}
 .example-card{
-    flex-shrink:0;width:220px;background:#09090b;border:1px solid #27272a;
+    flex:0 0 calc(50% - 8px);max-width:calc(50% - 8px);
+    background:#09090b;border:1px solid #27272a;
     border-radius:10px;overflow:hidden;cursor:pointer;transition:all .2s ease;
 }
 .example-card:hover{border-color:#1E90FF;transform:translateY(-2px);box-shadow:0 4px 12px rgba(30,144,255,.15)}
@@ -715,6 +1081,51 @@ body:not(.dark) #custom-run-btn *{color:#ffffff!important;-webkit-text-fill-colo
 }
 @keyframes spin{to{transform:rotate(360deg)}}
 .modern-loader .loader-text{font-size:13px;color:#a1a1aa;font-weight:500}
+.modern-loader .loader-timer{
+    margin-top:6px;font-family:'JetBrains Mono',monospace;font-size:22px;
+    font-weight:600;color:#e4e4e7;letter-spacing:.5px
+}
+.elapsed-badge{
+    position:absolute;top:12px;left:12px;z-index:6;
+    background:rgba(9,9,11,.82);border:1px solid rgba(255,255,255,.14);
+    color:#e4e4e7;font-family:'JetBrains Mono',monospace;font-size:12px;font-weight:600;
+    padding:5px 10px;border-radius:8px;backdrop-filter:blur(8px);
+    opacity:0;transition:opacity .25s ease;pointer-events:none
+}
+.elapsed-badge.visible{opacity:1}
+
+/* Engine selector */
+.engine-toggle{display:flex;flex-direction:column;gap:8px;margin-bottom:4px}
+.engine-opt{
+    display:flex;align-items:flex-start;gap:9px;padding:9px 11px;cursor:pointer;
+    border:1px solid rgba(255,255,255,.09);border-radius:9px;
+    background:rgba(255,255,255,.02);transition:border-color .18s ease,background .18s ease
+}
+.engine-opt:hover{border-color:rgba(255,255,255,.2);background:rgba(255,255,255,.045)}
+.engine-opt:has(input:checked){border-color:#6366f1;background:rgba(99,102,241,.1)}
+.engine-opt input{margin-top:2px;accent-color:#6366f1;flex-shrink:0}
+.engine-opt span{font-size:12px;color:#a1a1aa;line-height:1.45}
+.engine-opt b{color:#e4e4e7;font-weight:600}
+.cloud-panel{
+    display:none;margin-top:11px;padding-top:11px;
+    border-top:1px solid rgba(255,255,255,.07)
+}
+.cloud-panel.active{display:block}
+.cloud-label{display:block;font-size:11px;color:#71717a;margin-bottom:5px;font-weight:600;
+    text-transform:uppercase;letter-spacing:.4px}
+#cloud-model-select{
+    width:100%;padding:8px 10px;border-radius:8px;font-size:12.5px;
+    background:#18181b;color:#e4e4e7;border:1px solid rgba(255,255,255,.12)
+}
+.cloud-note{
+    margin-top:8px;font-size:11.5px;color:#a1a1aa;line-height:1.55;
+    background:rgba(255,255,255,.03);border-radius:7px;padding:8px 10px
+}
+.cloud-note .price{color:#fbbf24;font-weight:600;font-family:'JetBrains Mono',monospace}
+.cloud-note .rec{color:#34d399;font-weight:600}
+.cloud-key{margin-top:7px;font-size:11px;font-family:'JetBrains Mono',monospace}
+.cloud-key.ok{color:#34d399}
+.cloud-key.missing{color:#f87171}
 .loader-bar-track{width:200px;height:4px;background:#27272a;border-radius:2px;overflow:hidden}
 .loader-bar-fill{
     height:100%;background:linear-gradient(90deg,#1E90FF,#47A3FF,#1E90FF);
@@ -1106,17 +1517,40 @@ function init() {
         });
     }
 
+    let runStartedAt = 0, timerHandle = null;
+
+    function paintTimer() {
+        const el = document.getElementById('loader-timer');
+        if (el) el.textContent = ((Date.now() - runStartedAt) / 1000).toFixed(1) + 's';
+    }
+
     function showLoader() {
         const l = document.getElementById('output-loader');
         if (l) l.classList.add('active');
         const sb = document.querySelector('.sb-fixed');
         if (sb) sb.textContent = 'Processing\u2026';
+
+        runStartedAt = Date.now();
+        paintTimer();
+        if (timerHandle) clearInterval(timerHandle);
+        timerHandle = setInterval(paintTimer, 100);
+        const badge = document.getElementById('elapsed-badge');
+        if (badge) badge.classList.remove('visible');
     }
+
     function hideLoader() {
         const l = document.getElementById('output-loader');
         if (l) l.classList.remove('active');
+
+        if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
+        const elapsed = runStartedAt ? (Date.now() - runStartedAt) / 1000 : 0;
         const sb = document.querySelector('.sb-fixed');
-        if (sb) sb.textContent = 'Done';
+        if (sb) sb.textContent = elapsed ? 'Done in ' + elapsed.toFixed(1) + 's' : 'Done';
+        const badge = document.getElementById('elapsed-badge');
+        if (badge && elapsed) {
+            badge.textContent = '\u23f1 ' + elapsed.toFixed(1) + 's';
+            badge.classList.add('visible');
+        }
     }
     window.__showLoader = showLoader;
     window.__hideLoader = hideLoader;
@@ -1130,8 +1564,88 @@ function init() {
         return true;
     }
 
+    // --- Engine selector: local pipeline vs Alibaba Model Studio ---
+    window.__engine = 'local';
+    window.__cloudModel = '';
+
+    function initEngine() {
+        const dataEl = document.getElementById('cloud-models-data');
+        const select = document.getElementById('cloud-model-select');
+        const panel  = document.getElementById('cloud-panel');
+        const note   = document.getElementById('cloud-model-note');
+        const keyEl  = document.getElementById('cloud-key-status');
+        if (!dataEl || !select || !panel) { setTimeout(initEngine, 400); return; }
+
+        let models = {};
+        try { models = JSON.parse(dataEl.textContent); } catch (e) { return; }
+
+        const names = Object.keys(models);
+        select.innerHTML = '';
+        names.forEach(name => {
+            const m = models[name];
+            const opt = document.createElement('option');
+            opt.value = name;
+            opt.textContent = m.label + '  —  $' + m.price.toFixed(3) + '/image'
+                            + '  ·  up to ' + m.max_images + ' images'
+                            + (m.recommended ? '  ★ recommended' : '');
+            select.appendChild(opt);
+        });
+        const preferred = names.find(n => models[n].recommended) || names[0];
+        select.value = preferred;
+        window.__cloudModel = preferred;
+
+        function describe() {
+            const m = models[select.value];
+            if (!m) return;
+            window.__cloudModel = select.value;
+            note.innerHTML =
+                '<span class="price">' + (m.price_verified ? '$' : '≈$') + m.price.toFixed(3)
+                + ' per image</span>'
+                + ' &middot; measured ' + m.measured
+                + ' &middot; <b>up to ' + m.max_images + ' images</b>'
+                + (m.recommended ? ' &middot; <span class="rec">recommended</span>' : '')
+                + '<br>' + m.note
+                + (m.price_verified
+                    ? '<br>First 100 images free for 90 days.'
+                    : '<br><i>Price not listed on Alibaba\'s public pricing page — treat as approximate.</i>')
+                + '<br><i>Cloud models screen every image through Alibaba content moderation.</i>';
+            const maxEl = document.getElementById('cloud-max-images');
+            if (maxEl) maxEl.textContent = String(m.max_images);
+        }
+        select.addEventListener('change', describe);
+        describe();
+
+        const hasKey = (document.getElementById('cloud-key-present') || {}).textContent === 'yes';
+        keyEl.textContent = hasKey ? '● API key loaded from .env' : '● No API key — set DASHSCOPE_API_KEY in .env';
+        keyEl.className = 'cloud-key ' + (hasKey ? 'ok' : 'missing');
+
+        document.querySelectorAll('input[name="engine-choice"]').forEach(radio => {
+            radio.addEventListener('change', () => {
+                if (!radio.checked) return;
+                window.__engine = radio.value;
+                panel.classList.toggle('active', radio.value === 'cloud');
+                // The 19 LoRA styles are local weights; the cloud models cannot use them.
+                const loraSel = document.getElementById('custom-lora-select');
+                if (loraSel) {
+                    loraSel.disabled = (radio.value === 'cloud');
+                    loraSel.style.opacity = (radio.value === 'cloud') ? '0.45' : '1';
+                }
+                if (radio.value === 'cloud' && !hasKey && window.__showToast) {
+                    window.__showToast('No API key found — add DASHSCOPE_API_KEY to .env', 'error');
+                }
+            });
+        });
+    }
+    initEngine();
+
     window.__clickGradioRunBtn = function() {
         if (!validateBeforeRun()) return;
+        const maxEl = document.getElementById('cloud-max-images');
+        const maxImgs = maxEl ? parseInt(maxEl.textContent, 10) : 3;
+        if (window.__engine === 'cloud' && images.length > maxImgs) {
+            showToast('Cloud API accepts up to ' + maxImgs + ' images (you have ' + images.length + ')', 'error');
+            return;
+        }
         syncPromptToGradio(); syncImagesToGradio(); syncLoraToGradio(); showLoader();
         setTimeout(() => {
             const gradioBtn = document.getElementById('gradio-run-btn');
@@ -1279,6 +1793,8 @@ with gr.Blocks() as demo:
     guidance_scale    = gr.Slider(minimum=1.0, maximum=10.0, step=0.1, value=1.0, elem_id="gradio-guidance", elem_classes="hidden-input", container=False)
     steps             = gr.Slider(minimum=1, maximum=50, step=1, value=4,       elem_id="gradio-steps",      elem_classes="hidden-input", container=False)
     result            = gr.Image(elem_id="gradio-result",                       elem_classes="hidden-input", container=False, format="png")
+    engine_choice      = gr.Textbox(value="local", elem_id="gradio-engine",     elem_classes="hidden-input", container=False)
+    cloud_model_choice = gr.Textbox(value=DEFAULT_CLOUD_MODEL, elem_id="gradio-cloud-model", elem_classes="hidden-input", container=False)
 
     example_idx      = gr.Textbox(value="", elem_id="example-idx-input",   elem_classes="hidden-input", container=False)
     example_result   = gr.Textbox(value="", elem_id="example-result-data",  elem_classes="hidden-input", container=False)
@@ -1380,6 +1896,42 @@ with gr.Blocks() as demo:
             </div>
           </div>
 
+          <!-- Quick prompt bar (below the photos). Edit the text in each onclick to your own prompts. -->
+          <div class="suggestions-section" id="quick-prompt-bar">
+            <div class="suggestions-title">Fantasy Looks &mdash; click to apply</div>
+            <div class="suggestions-wrap">
+              <button class="suggestion-chip" onclick="window.__setPrompt('Transform the person into a fantasy elf with pointed ears, ornate armor, and an enchanted forest background. Preserve identity.')">Elf</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Reimagine as a cyberpunk character with neon city lights, futuristic clothing, and glowing accents. Preserve identity.')">Cyberpunk</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Transform into a medieval knight in detailed plate armor with a dramatic castle background. Preserve identity.')">Knight</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Transform into a gothic vampire with pale skin, elegant Victorian attire, and moody candlelit lighting. Preserve identity.')">Vampire</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Reimagine as a comic-book superhero with a bold costume, cape, and a dynamic city skyline. Preserve identity.')">Superhero</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Transform into a magical fairy with delicate glowing wings, sparkling particles, and a whimsical enchanted meadow. Preserve identity.')">Fairy</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Transform into a powerful wizard with flowing robes, a glowing staff, and swirling arcane magic effects. Preserve identity.')">Wizard</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Transform into an epic fantasy warrior with rugged battle armor on a misty battlefield. Preserve identity.')">Warrior</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Transform into a steampunk inventor with brass goggles, Victorian gear, and a workshop full of cogs. Preserve identity.')">Steampunk</button>
+              <button class="suggestion-chip" onclick="window.__setPrompt('Reimagine as royalty in a regal crown and ornate robes inside a grand palace. Preserve identity.')">Royalty</button>
+            </div>
+          </div>
+
+          <!-- NSFW / explicit sex-scene woman-edit edition -->
+          <div class="suggestions-section nsfw-edition" id="nsfw-woman-edit-bar">
+            <div class="suggestions-title">NSFW Woman Edit &mdash; sex scenes (adult only)</div>
+            <div class="suggestions-wrap">
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into an explicit sex scene: completely naked, body glistening with oil, on all fours in doggy style, arched back, looking back at the camera. Keep her exact face identity, adult woman only.')">Doggy Oiled</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo: fully nude and oiled, on her knees in doggy position with hips raised high, wet shiny skin, erotic bedroom lighting. Preserve her exact face identity, adult woman only.')">Doggy Knees</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into missionary sex: naked on her back, legs spread, oiled skin, moaning expression, intimate close-up. Keep the same face identity, adult woman only.')">Missionary</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into cowgirl sex: fully naked, straddling on top, oiled body, riding motion pose, breasts forward. Preserve her exact face identity, adult woman only.')">Cowgirl</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into reverse cowgirl: completely nude, oiled skin, riding reverse, looking back over her shoulder. Keep her face identity, adult woman only.')">Reverse Cowgirl</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo: naked, covered in shiny body oil, standing and bent over doggy style, hands on bed, ass raised. Preserve face identity, adult woman only.')">Bent Over</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into a nude oiled blowjob scene: on her knees, naked, oily skin, looking up seductively. Keep her exact face identity, adult woman only.')">On Knees BJ</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into spooning sex from behind: fully nude, oiled body, lying on her side, legs open, erotic soft light. Preserve face identity, adult woman only.')">Spooning</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into standing doggy sex against a wall: naked, oiled skin, pressed forward, legs apart. Keep the same face identity, adult woman only.')">Standing Doggy</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo: completely naked and dripping with oil, legs up in mating press pose, intense sex scene, sweaty skin. Preserve her exact face identity, adult woman only.')">Mating Press</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into prone bone sex: fully nude face-down, oiled body, hips raised, face turned to camera. Keep her face identity, adult woman only.')">Prone Bone</button>
+              <button class="suggestion-chip nsfw" onclick="window.__setPrompt('Edit the woman in the photo into hardcore sex: naked, oiled shiny skin, doggy style with hair pulled, arched back, explicit bedroom scene. Preserve exact face identity, adult woman only.')">Hardcore Doggy</button>
+            </div>
+          </div>
+
         </div><!-- /left -->
 
         <!-- Right -->
@@ -1419,13 +1971,40 @@ with gr.Blocks() as demo:
                 {DOWNLOAD_SVG} Save
               </span>
             </div>
+            <div class="elapsed-badge" id="elapsed-badge"></div>
             <div class="out-body" id="output-image-container">
               <div class="modern-loader" id="output-loader">
                 <div class="loader-spinner"></div>
                 <div class="loader-text">Processing image&hellip;</div>
+                <div class="loader-timer" id="loader-timer">0.0s</div>
                 <div class="loader-bar-track"><div class="loader-bar-fill"></div></div>
               </div>
               <div class="out-placeholder" id="output-placeholder">Result will appear here</div>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <div class="settings-group-title">Engine</div>
+            <div class="settings-group-body">
+              <div class="engine-toggle">
+                <label class="engine-opt">
+                  <input type="radio" name="engine-choice" value="local" checked>
+                  <span><b>Local</b> &mdash; your RTX 5090, free, all 19 LoRA styles</span>
+                </label>
+                <label class="engine-opt">
+                  <input type="radio" name="engine-choice" value="cloud">
+                  <span><b>Qwen Cloud API</b> &mdash; faster, costs money, no LoRA styles</span>
+                </label>
+              </div>
+              <div id="cloud-panel" class="cloud-panel">
+                <label class="cloud-label">Cloud model</label>
+                <select id="cloud-model-select"></select>
+                <div id="cloud-model-note" class="cloud-note"></div>
+                <div id="cloud-key-status" class="cloud-key"></div>
+                <div id="cloud-models-data" style="display:none">{html_lib.escape(json.dumps(CLOUD_MODELS))}</div>
+                <div id="cloud-key-present" style="display:none">{"yes" if API_KEY else "no"}</div>
+                <div id="cloud-max-images" style="display:none">{API_MAX_IMAGES}</div>
+              </div>
             </div>
           </div>
 
@@ -1478,9 +2057,10 @@ with gr.Blocks() as demo:
 
     run_btn.click(
         fn=infer,
-        inputs=[hidden_images_b64, prompt, lora_adapter, seed, randomize_seed, guidance_scale, steps],
+        inputs=[hidden_images_b64, prompt, lora_adapter, seed, randomize_seed,
+                guidance_scale, steps, engine_choice, cloud_model_choice],
         outputs=[result, seed],
-        js=r"""(imgs, p, la, s, rs, gs, st) => {
+        js=r"""(imgs, p, la, s, rs, gs, st, en, cm) => {
             const images    = window.__uploadedImages || [];
             const b64Array  = images.map(img => img.b64);
             const imgsJson  = JSON.stringify(b64Array);
@@ -1488,7 +2068,9 @@ with gr.Blocks() as demo:
             const loraEl    = document.getElementById('custom-lora-select');
             const promptVal = promptEl ? promptEl.value : p;
             const loraVal   = loraEl   ? loraEl.value   : la;
-            return [imgsJson, promptVal, loraVal, s, rs, gs, st];
+            const engineVal = window.__engine     || 'local';
+            const modelVal  = window.__cloudModel || cm;
+            return [imgsJson, promptVal, loraVal, s, rs, gs, st, engineVal, modelVal];
         }""",
     )
 
@@ -1500,7 +2082,7 @@ with gr.Blocks() as demo:
     )
 
 if __name__ == "__main__":
-    demo.queue(max_size=50).launch(
+    demo.queue(default_concurrency_limit=1, max_size=50).launch(
         css=css,
         mcp_server=True,
         ssr_mode=False,
